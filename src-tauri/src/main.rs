@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod file_clipboard;
 mod files;
 use serde::Serialize;
 use ssh_core::{Profile, SessionEvent, SessionManager};
@@ -348,6 +350,7 @@ fn main() {
             files::sftp_auth,
             files::sftp_tasks,
             files::sftp_enqueue,
+            files::sftp_clipboard_paths,
             files::sftp_local_upload_drives,
             files::sftp_local_upload_directory,
             files::sftp_inspect_upload,

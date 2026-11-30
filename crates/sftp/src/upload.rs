@@ -1,6 +1,6 @@
 use crate::{
     remote_join, remote_name, remote_parent, transfer::is_missing, Connection, Transfer,
-    MAX_TRANSFERS,
+    UploadGroup, MAX_TRANSFERS,
 };
 use serde::Serialize;
 use ssh_core::Profile;
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_UPLOAD_ENTRIES: usize = 8192;
+pub const MAX_UPLOAD_ENTRIES: usize = 8192;
 const MAX_UPLOAD_DEPTH: usize = 64;
 
 #[derive(Clone, Serialize)]
@@ -26,6 +26,7 @@ pub struct UploadPreview {
 
 struct UploadEntry {
     root: PathBuf,
+    group: Option<UploadGroup>,
     local: PathBuf,
     remote: PathBuf,
     folder: bool,
@@ -115,9 +116,9 @@ fn scan(
             continue;
         };
         let remote = remote_join(directory, base)?;
-        pending.push((path.clone(), path, remote, 0));
+        pending.push((path.clone(), path, remote, 0, None));
     }
-    while let Some((root, local, remote, depth)) = pending.pop() {
+    while let Some((root, local, remote, depth, mut group)) = pending.pop() {
         if depth > MAX_UPLOAD_DEPTH {
             return Err(format!("每次最多扫描 {MAX_UPLOAD_ENTRIES} 个文件和目录，目录深度不能超过 {MAX_UPLOAD_DEPTH} 层"));
         }
@@ -131,6 +132,13 @@ fn scan(
             continue;
         }
         if metadata.is_dir() {
+            // 同一批次中的每个顶层目录独立分组，续传时沿用原组标识。
+            if depth == 0 {
+                group = Some(UploadGroup {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    remote: remote.clone(),
+                });
+            }
             for child in std::fs::read_dir(&local)
                 .map_err(|e| format!("读取目录 {} 失败：{e}", local.display()))?
             {
@@ -149,11 +157,13 @@ fn scan(
                     child.path(),
                     remote_join(&remote, name)?,
                     depth + 1,
+                    group.clone(),
                 ));
             }
         }
         entries.push(UploadEntry {
             root,
+            group,
             local,
             remote,
             depth,
@@ -332,7 +342,7 @@ impl PreparedUpload {
                 file.local,
                 file.remote,
                 file.root,
-                replace,
+                (replace, file.group),
                 state,
             ) {
                 Ok(task) => tasks.push(task),
@@ -349,5 +359,76 @@ impl PreparedUpload {
             }
         }
         Ok(tasks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_upload_keeps_distinct_groups_in_resume_records() {
+        let fixture = tempfile::tempdir().unwrap();
+        let incoming = fixture.path().join("incoming");
+        let folder = incoming.join("目录 A");
+        let other = incoming.join("目录 B");
+        let standalone = incoming.join("独立.txt");
+        std::fs::create_dir_all(folder.join("子目录")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for file in [
+            folder.join("file"),
+            folder.join("子目录/file"),
+            other.join("file"),
+            standalone.clone(),
+        ] {
+            std::fs::write(file, "上传分组").unwrap();
+        }
+        let directory = Path::new("/upload");
+        let (entries, skipped) =
+            scan(vec![folder.clone(), other, standalone], directory, None).unwrap();
+        assert_eq!(skipped, 0);
+        let prepared = PreparedUpload {
+            files: entries
+                .into_iter()
+                .filter(|entry| !entry.folder)
+                .map(|entry| (entry, false))
+                .collect(),
+            folders: 3,
+            skipped,
+        };
+        let profile = Profile {
+            id: "group-test".into(),
+            name: "上传分组".into(),
+            host: "fixture".into(),
+            username: String::new(),
+            port: None,
+            identity_file: String::new(),
+            group: String::new(),
+            favorite: false,
+            password_saved: false,
+        };
+        let state = fixture.path().join("transfers");
+        let tasks = prepared.create_transfers(profile, &state).unwrap();
+        let group = |remote: &str| {
+            tasks
+                .iter()
+                .find(|task| task.remote == Path::new(remote))
+                .unwrap()
+                .upload_group
+                .as_ref()
+        };
+        let first = group("/upload/目录 A/file").unwrap();
+        assert_eq!(first.remote, Path::new("/upload/目录 A"));
+        assert_eq!(Some(first), group("/upload/目录 A/子目录/file"));
+        assert_ne!(first.id, group("/upload/目录 B/file").unwrap().id);
+        assert!(group("/upload/独立.txt").is_none());
+        let (second, _) = scan(vec![folder], directory, None).unwrap();
+        assert_ne!(first.id, second[0].group.as_ref().unwrap().id);
+        let restored = Transfer::restore(&state).unwrap();
+        assert_eq!(restored.len(), tasks.len());
+        for task in restored {
+            let original = tasks.iter().find(|t| t.id == task.id).unwrap();
+            assert_eq!(task.upload_group, original.upload_group);
+        }
     }
 }

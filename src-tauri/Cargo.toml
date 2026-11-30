@@ -1,6 +1,6 @@
 [package]
 name = "hshell-desktop"
-version = "0.3.17"
+version = "0.3.18"
 description = "A quiet, lightweight SSH workspace"
 edition = "2021"
 rust-version = "1.90"
@@ -21,4 +21,4 @@ tauri-plugin-clipboard-manager = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_UI_Shell"] }

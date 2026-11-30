@@ -53,6 +53,7 @@ interface Task {
   local: string;
   remote: string;
   partial: string;
+  group: { id: string; remote: string } | null;
   status: string;
   bytes: number;
   total: number;
@@ -173,6 +174,8 @@ export class FilesPane {
   private choosingDownload = false;
   private limit = 500;
   private choosingUpload = false;
+  private uploadRefresh = false;
+  private pointerInFiles = false;
   private tasks = new Map<string, Task>();
   private authAbort = new AbortController();
   private transferAuth = new Map<string, AbortController>();
@@ -196,7 +199,7 @@ export class FilesPane {
       <div class="file-browser">
       <div class="files-heading"><strong>远程文件</strong><p class="files-host"></p></div>
       <form class="files-path"><button type="button" class="icon-button" data-action="up" aria-label="上一级目录">${icon("ArrowUp")}</button><input aria-label="远程 Unix 目录" placeholder="/home/user" spellcheck="false"><button type="submit" class="icon-button" aria-label="打开远程目录">${icon("RotateCw")}</button></form>
-      <div class="files-tools"><div class="files-actions"><button type="button" class="dark-button" data-action="upload" aria-haspopup="dialog" title="选择文件和文件夹，也可直接拖入">${icon("Upload")} 上传</button><button class="dark-button" data-action="download">${icon("Download")} 下载</button><button class="icon-button" data-action="mkdir" aria-label="新建远程目录">${icon("FolderPlus")}</button><button class="dark-button" data-action="connect">重新连接</button></div>
+      <div class="files-tools"><div class="files-actions"><button type="button" class="dark-button" data-action="upload" aria-haspopup="dialog" title="选择文件和文件夹，也可拖入或在文件列表粘贴">${icon("Upload")} 上传</button><button class="dark-button" data-action="download">${icon("Download")} 下载</button><button class="icon-button" data-action="mkdir" aria-label="新建远程目录">${icon("FolderPlus")}</button><button class="dark-button" data-action="connect">重新连接</button></div>
       <input class="files-filter" type="search" aria-label="按文件名筛选当前目录" placeholder="筛选文件名" autocomplete="off" spellcheck="false"></div>
       <p class="files-message" role="status"></p>
       <p class="files-message files-filter-result" role="status" hidden></p>
@@ -204,6 +207,7 @@ export class FilesPane {
         <div class="file-columns" aria-hidden="true"><span>名称</span><span class="file-type">类型</span><span class="file-size">大小</span><span class="file-modified" title="本地时区">修改时间</span><span class="file-owner" title="优先显示远端用户名，没有用户名时显示 UID">所有者</span></div>
         <div class="files-list" role="listbox" aria-label="远程文件，可多选" aria-multiselectable="true" tabindex="0"></div>
       </div>
+      <div class="files-paste-menu" popover><button type="button" class="dark-button" data-action="paste-upload">粘贴并上传 <kbd>Ctrl+V</kbd></button></div>
       <div class="files-selection"><button class="dark-button" data-action="copy-path">复制路径</button><button class="dark-button" data-action="rename">重命名</button><button class="dark-button" data-action="remove">删除</button><span></span></div>
       </div>
       <div class="transfers-heading"><strong>传输任务</strong><span>最多两路</span></div><div class="transfer-list" aria-label="传输任务"></div>
@@ -230,6 +234,53 @@ export class FilesPane {
       this.clearSelection();
       this.el(".files-list-scroll").scrollTop = 0;
       this.renderEntries();
+    });
+    const fileArea = this.el(".files-list-scroll");
+    const pasteMenu = this.el(".files-paste-menu");
+    fileArea.addEventListener(
+      "pointerenter",
+      () => (this.pointerInFiles = true),
+    );
+    fileArea.addEventListener(
+      "pointerleave",
+      () => (this.pointerInFiles = false),
+    );
+    fileArea.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      if (!this.canUpload()) return;
+      pasteMenu.showPopover();
+      const { width, height } = pasteMenu.getBoundingClientRect();
+      const bounds = fileArea.getBoundingClientRect();
+      const x = event.clientX || bounds.left + 8;
+      const y = event.clientY || bounds.top + 8;
+      pasteMenu.style.left = `${Math.max(0, Math.min(x, innerWidth - width))}px`;
+      pasteMenu.style.top = `${Math.max(0, Math.min(y, innerHeight - height))}px`;
+      pasteMenu.querySelector("button")!.focus();
+    });
+    document.addEventListener("keydown", (event) => {
+      const target = event.target;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        !event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.key.toLowerCase() !== "v" ||
+        !this.canUpload() ||
+        document.querySelector("dialog[open]") ||
+        (target instanceof HTMLElement &&
+          (target.isContentEditable ||
+            target.matches("input, textarea, select"))) ||
+        !(
+          this.pointerInFiles ||
+          (target instanceof Node && fileArea.contains(target)) ||
+          pasteMenu.matches(":popover-open")
+        )
+      )
+        return;
+      event.preventDefault();
+      if (!event.repeat)
+        void this.pasteUpload().catch((error) => this.notify(String(error)));
     });
     this.el(".files-list").addEventListener("keydown", (event) => {
       if (
@@ -384,35 +435,43 @@ export class FilesPane {
   }
 
   async boot() {
+    // 监听先于快照；已收到终态的任务不能被较旧的快照重新加入。
+    let seen: Set<string> | undefined = new Set();
     await listen<TransferEvent>("sftp-transfer", ({ payload }) => {
       if (payload.type === "task") {
-        const previous = this.tasks.get(payload.task.id);
-        this.tasks.set(payload.task.id, payload.task);
+        const { task } = payload;
+        const previous = this.tasks.get(task.id);
+        seen?.add(task.id);
+        const uploaded =
+          task.direction === "Upload" && task.status === "complete";
+        if (uploaded) this.removeTask(task);
+        else this.tasks.set(task.id, task);
         if (!["running", "pausing"].includes(payload.task.status)) {
           this.transferAuth.get(payload.task.id)?.abort();
           this.transferAuth.delete(payload.task.id);
         }
+        if (!uploaded) {
+          if (
+            previous?.status === task.status &&
+            previous.verifying === task.verifying &&
+            previous.error === task.error
+          )
+            this.updateProgress(task);
+          else this.renderTask(task);
+        }
+        if (previous?.status !== task.status) this.reportTasks();
         if (
-          previous?.status === payload.task.status &&
-          previous?.verifying === payload.task.verifying &&
-          previous?.error === payload.task.error
-        )
-          this.updateProgress(payload.task);
-        else this.renderTask(payload.task);
-        if (previous?.status !== payload.task.status) this.reportTasks();
-        if (
-          payload.task.direction === "Upload" &&
-          payload.task.status === "complete" &&
-          previous?.status !== "complete" &&
+          uploaded &&
           this.ready &&
-          !this.busy &&
-          this.profile?.id === payload.task.profileId &&
-          this.profile.host === payload.task.host &&
-          this.profile.username === payload.task.username &&
-          this.profile.port === payload.task.port &&
-          remoteParent(payload.task.remote) === this.directory
-        )
-          void this.list(this.directory, true);
+          this.profile?.id === task.profileId &&
+          this.profile.host === task.host &&
+          this.profile.username === task.username &&
+          this.profile.port === task.port &&
+          remoteParent(task.remote) === this.directory
+        ) {
+          this.uploadRefresh = true;
+          this.flushUploadRefresh();
+        }
       } else {
         let abort = this.transferAuth.get(payload.id);
         if (!abort) {
@@ -449,9 +508,14 @@ export class FilesPane {
       this.dragDrop(payload),
     );
     const tasks = await invoke<Task[]>("sftp_tasks");
-    for (const task of tasks)
-      if (!this.tasks.has(task.id)) this.tasks.set(task.id, task);
-    this.renderTasks();
+    for (const task of tasks) {
+      if (!seen?.has(task.id)) {
+        this.tasks.set(task.id, task);
+        this.renderTask(task);
+      }
+    }
+    seen = undefined;
+    this.reportTasks();
   }
 
   openWorkspace(id: string, profile: Profile | null) {
@@ -475,8 +539,13 @@ export class FilesPane {
     this.opened = visible;
     this.root.hidden = !visible;
     this.root.classList.remove("drag-upload");
-    if (!visible) this.uploadPicker.close();
+    if (!visible) {
+      this.uploadPicker.close();
+      this.el(".files-paste-menu").hidePopover();
+      this.pointerInFiles = false;
+    }
     this.controls();
+    this.flushUploadRefresh();
   }
 
   forgetWorkspace(id: string) {
@@ -502,6 +571,8 @@ export class FilesPane {
   private stopBrowser() {
     const id = this.browser;
     this.browser = "";
+    this.uploadRefresh = false;
+    this.el(".files-paste-menu").hidePopover();
     this.uploadPicker.close();
     this.ready = false;
     this.busy = false;
@@ -556,7 +627,10 @@ export class FilesPane {
           this.entries = [];
           this.message(event.error);
         } else {
-          if (this.directory !== event.path) this.filterInput.value = "";
+          if (this.directory !== event.path) {
+            this.filterInput.value = "";
+            this.uploadRefresh = false;
+          }
           this.directory = event.path!;
           this.listedDirectory = event.path!;
           this.input.value = this.directory;
@@ -580,11 +654,13 @@ export class FilesPane {
         if (position?.path === this.listedDirectory)
           this.el(".files-list-scroll").scrollTop = position.scroll;
         this.controls();
+        this.flushUploadRefresh();
       } else if (event.type === "changed") {
         this.busy = false;
         if (event.error) {
           this.message(event.error);
           this.controls();
+          this.flushUploadRefresh();
         } else void this.list(this.directory);
       } else if (event.type === "closed") {
         this.uploadPicker.close();
@@ -636,6 +712,11 @@ export class FilesPane {
     }
   }
 
+  private flushUploadRefresh() {
+    if (this.uploadRefresh && this.canUpload())
+      void this.list(this.directory, true);
+  }
+
   private async list(path: string, preserveSelection = false) {
     if (
       !this.ready ||
@@ -649,6 +730,7 @@ export class FilesPane {
       if (preserveSelection) this.restorePosition = position;
     }
     const id = this.browser;
+    this.uploadRefresh = false;
     this.busy = true;
     this.entries = [];
     this.clearSelection();
@@ -765,7 +847,7 @@ export class FilesPane {
       `[data-transfer-id="${CSS.escape(task.id)}"]`,
     );
     if (!row) {
-      this.renderTasks();
+      this.renderTask(task);
       return;
     }
     row.querySelector("progress")!.value = task.total
@@ -776,23 +858,64 @@ export class FilesPane {
   }
 
   private reportTasks() {
-    this.tasksChanged(
-      this.tasks.size,
-      [...this.tasks.values()].filter(activeTask).length,
-    );
-  }
-
-  private renderTasks() {
-    this.reportTasks();
     const list = this.el(".transfer-list");
-    list.replaceChildren();
-    for (const task of this.tasks.values()) this.renderTask(task);
-    if (!this.tasks.size) {
+    const counts = new Map<
+      string,
+      { total: number; running: number; paused: number }
+    >();
+    let active = 0;
+    for (const task of this.tasks.values()) {
+      if (activeTask(task)) active++;
+      if (!task.group) continue;
+      const id = task.group.id;
+      const count = counts.get(id) ?? { total: 0, running: 0, paused: 0 };
+      count.total++;
+      if (task.status === "running" || task.status === "pausing")
+        count.running++;
+      if (task.status === "paused") count.paused++;
+      counts.set(id, count);
+    }
+    for (const group of list.querySelectorAll<HTMLElement>(
+      "[data-transfer-group]",
+    )) {
+      const count = counts.get(group.dataset.transferGroup!);
+      if (!count) group.remove();
+      else {
+        const summary = group.querySelector(".transfer-group-status")!;
+        const text = `剩余 ${count.total} 项${count.running ? ` · ${count.running} 进行中` : ""}${count.paused ? ` · ${count.paused} 待处理` : ""}`;
+        if (summary.textContent !== text) summary.textContent = text;
+      }
+    }
+    this.tasksChanged(this.tasks.size, active);
+    if (!this.tasks.size && !list.querySelector(".files-message")) {
       const empty = document.createElement("p");
       empty.className = "files-message";
       empty.textContent = "暂无传输任务";
       list.append(empty);
     }
+  }
+
+  private removeTask(task: Task) {
+    this.tasks.delete(task.id);
+    this.root
+      .querySelector(`[data-transfer-id="${CSS.escape(task.id)}"]`)
+      ?.remove();
+  }
+
+  private taskContainer(task: Task, list: HTMLElement) {
+    if (!task.group) return list;
+    const { id, remote } = task.group;
+    let group = list.querySelector<HTMLDetailsElement>(
+      `[data-transfer-group="${CSS.escape(id)}"]`,
+    );
+    if (!group) {
+      group = document.createElement("details");
+      group.className = "transfer-group";
+      group.dataset.transferGroup = id;
+      group.innerHTML = `<summary>${icon("Folder")}<strong title="${escape(`${task.name} · ${remote}`)}">${escape(remote.split("/").at(-1)!)}</strong><span class="transfer-group-status"></span></summary><div class="transfer-group-files"></div>`;
+      list.append(group);
+    }
+    return group.querySelector<HTMLElement>(".transfer-group-files")!;
   }
 
   private renderTask(task: Task) {
@@ -810,7 +933,12 @@ export class FilesPane {
     const progress = task.total
       ? Math.min(100, (task.bytes / task.total) * 100)
       : 0;
-    row.innerHTML = `<div>${icon(task.direction)}<strong title="${escape(task.local)}">${escape(task.direction === "Upload" ? localBasename(task.local) : (task.remote.split("/").at(-1) ?? task.remote))}</strong><span>${task.verifying ? "校验断点" : (status[task.status] ?? task.status)}</span></div><progress max="100" value="${progress}" aria-label="传输进度"></progress><p>${escape(task.name)} · ${size(task.bytes)} / ${size(task.total)}</p><p class="transfer-error" ${task.error ? "" : "hidden"}></p><div class="transfer-actions"></div>`;
+    const filename = task.group
+      ? task.remote.slice(task.group.remote.length + 1)
+      : task.direction === "Upload"
+        ? localBasename(task.local)
+        : (task.remote.split("/").at(-1) ?? task.remote);
+    row.innerHTML = `<div>${icon(task.direction)}<strong title="${escape(task.local)}">${escape(filename)}</strong><span>${task.verifying ? "校验断点" : (status[task.status] ?? task.status)}</span></div><progress max="100" value="${progress}" aria-label="传输进度"></progress><p>${escape(task.name)} · ${size(task.bytes)} / ${size(task.total)}</p><p class="transfer-error" ${task.error ? "" : "hidden"}></p><div class="transfer-actions"></div>`;
     row.querySelector(".transfer-error")!.textContent = task.error;
     const actions = row.querySelector(".transfer-actions")!;
     if (task.status !== "complete") {
@@ -843,8 +971,8 @@ export class FilesPane {
         )
           return;
         await invoke("sftp_task_action", { id: task.id, action: "remove" });
-        this.tasks.delete(task.id);
-        this.renderTasks();
+        this.removeTask(task);
+        this.reportTasks();
       })().catch((error) => this.notify(String(error)));
     };
     actions.append(remove);
@@ -853,7 +981,7 @@ export class FilesPane {
       `[data-transfer-id="${CSS.escape(task.id)}"]`,
     );
     if (previous) previous.replaceWith(row);
-    else list.append(row);
+    else this.taskContainer(task, list).append(row);
   }
 
   private askName(title: string, initial = ""): Promise<string | null> {
@@ -896,10 +1024,20 @@ export class FilesPane {
     });
   }
 
-  private async upload(dropped?: string[]) {
+  private pasteUpload() {
+    this.el(".files-paste-menu").hidePopover();
+    return this.upload(async () => {
+      const paths = await invoke<string[]>("sftp_clipboard_paths");
+      if (!paths.length) this.notify("剪贴板中没有可上传的本地文件或文件夹。");
+      return paths;
+    });
+  }
+
+  private async upload(source?: string[] | (() => Promise<string[]>)) {
     if (!this.canUpload()) return;
     const { browser, directory, generation } = this;
     const current = () =>
+      this.opened &&
       this.ready &&
       !this.busy &&
       this.browser === browser &&
@@ -910,7 +1048,10 @@ export class FilesPane {
     let refresh = false;
     let inspecting = false;
     try {
-      const paths = dropped ?? (await this.uploadPicker.choose(directory));
+      const paths =
+        typeof source === "function"
+          ? await source()
+          : (source ?? (await this.uploadPicker.choose(directory)));
       if (!paths.length || !current()) return;
       inspecting = true;
       this.message("正在扫描本地文件并检查远程目标…");
@@ -952,6 +1093,7 @@ export class FilesPane {
         this.message(
           this.entries.length ? `${this.entries.length} 项` : "目录为空",
         );
+      this.flushUploadRefresh();
     }
   }
 
@@ -1035,6 +1177,7 @@ export class FilesPane {
     } finally {
       this.choosingDownload = false;
       this.controls();
+      this.flushUploadRefresh();
     }
   }
 
@@ -1048,6 +1191,7 @@ export class FilesPane {
       await this.list(remoteParent(this.directory));
       return;
     }
+    if (action === "paste-upload") return this.pasteUpload();
     if (action === "upload") {
       try {
         await this.upload();

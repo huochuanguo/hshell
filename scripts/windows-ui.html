@@ -27,6 +27,22 @@
       window.addEventListener("hshell-fixture-drag", ({ detail }) => {
         void emit(TauriEvent[detail.event], detail.payload);
       });
+      let clipboardFiles = [];
+      let clipboardDelay = 0;
+      window.addEventListener("hshell-fixture-clipboard", ({ detail }) => {
+        ({ files: clipboardFiles, delay: clipboardDelay = 0 } = detail);
+      });
+      window.addEventListener("hshell-fixture-transfer", ({ detail }) => {
+        const task = tasks.find(({ remote }) => remote === detail.remote);
+        if (!task) throw new Error(`找不到传输夹具：${detail.remote}`);
+        Object.assign(task, detail);
+        if (task.direction === "Upload" && task.status === "complete")
+          tasks = tasks.filter((item) => item !== task);
+        void emit("sftp-transfer", {
+          type: "task",
+          task: structuredClone(task),
+        });
+      });
       let profiles = [profile];
       let snippets = [];
       const browsers = new Map();
@@ -91,6 +107,7 @@
           local: args.local,
           remote: args.remotePath,
           partial: args.local + ".part",
+          group: args.group ?? null,
           status: "running",
           bytes: 1048576,
           total: 8388608,
@@ -304,6 +321,14 @@
             return "C:\\Temp\\hshell-export.json";
           if (cmd === "plugin:dialog|save")
             return "C:\\Users\\测试用户\\下载 文件.txt";
+          if (cmd === "sftp_clipboard_paths") {
+            const paths = clipboardFiles;
+            if (clipboardDelay)
+              await new Promise((resolve) =>
+                setTimeout(resolve, clipboardDelay),
+              );
+            return paths;
+          }
           if (cmd === "sftp_inspect_upload") {
             const id = crypto.randomUUID();
             const items = args.paths
@@ -356,12 +381,21 @@
                 });
                 folders++;
               }
-              await addTask({
-                direction: "Upload",
-                local: folder ? `${local}\\文件.txt` : local,
-                remotePath: folder ? `${remote}/文件.txt` : remote,
-              });
-              added++;
+              const files = folder ? ["文件.txt", "子目录/第二个.txt"] : [""];
+              const group = folder ? { id: crypto.randomUUID(), remote } : null;
+              const { profile } = browsers.get(args.id);
+              for (const file of files) {
+                await addTask({
+                  profile,
+                  direction: "Upload",
+                  local: folder
+                    ? `${local}\\${file.replaceAll("/", "\\")}`
+                    : local,
+                  remotePath: folder ? `${remote}/${file}` : remote,
+                  group,
+                });
+                added++;
+              }
             }
             return { added, folders, skipped };
           }

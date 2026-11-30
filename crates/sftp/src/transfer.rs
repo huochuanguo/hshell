@@ -46,6 +46,8 @@ struct Revision {
 /// Only a private partial file is modified; the destination appears on success.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Transfer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_group: Option<UploadGroup>,
     pub id: String,
     pub profile: Profile,
     pub direction: Direction,
@@ -62,6 +64,12 @@ pub struct Transfer {
     publishing: bool,
     #[serde(default)]
     upload_root: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadGroup {
+    pub id: String,
+    pub remote: PathBuf,
 }
 
 fn local_revision(metadata: &std::fs::Metadata) -> Result<Revision, String> {
@@ -99,14 +107,21 @@ impl Transfer {
         remote: PathBuf,
         state: &Path,
     ) -> Result<Self, String> {
-        Self::new_task(direction, profile, local, remote, state, (None, false))
+        Self::new_task(
+            direction,
+            profile,
+            local,
+            remote,
+            state,
+            (None, false, None),
+        )
     }
     pub(crate) fn new_upload(
         profile: Profile,
         local: PathBuf,
         remote: PathBuf,
         root: PathBuf,
-        replace: bool,
+        (replace, group): (bool, Option<UploadGroup>),
         state: &Path,
     ) -> Result<Self, String> {
         Self::new_task(
@@ -115,7 +130,7 @@ impl Transfer {
             local,
             remote,
             state,
-            (Some(root), replace),
+            (Some(root), replace, group),
         )
     }
     fn new_task(
@@ -124,7 +139,7 @@ impl Transfer {
         local: PathBuf,
         remote: PathBuf,
         state: &Path,
-        (upload_root, replace): (Option<PathBuf>, bool),
+        (upload_root, replace, upload_group): (Option<PathBuf>, bool, Option<UploadGroup>),
     ) -> Result<Self, String> {
         if !local.is_absolute() || !crate::remote_absolute(&remote) {
             return Err("传输路径必须为绝对路径".into());
@@ -143,6 +158,7 @@ impl Transfer {
         };
         let job = Self {
             id: id.clone(),
+            upload_group,
             profile,
             direction,
             local,

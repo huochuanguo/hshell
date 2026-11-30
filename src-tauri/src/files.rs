@@ -1,6 +1,6 @@
 use hshell_sftp::{
     remote_absolute, remote_join, BrowseRequest, Browser, BrowserEvent, Direction, Transfer,
-    TransferEvent, UploadPreview, WorkerControl, MAX_TRANSFERS,
+    TransferEvent, UploadGroup, UploadPreview, WorkerControl, MAX_TRANSFERS,
 };
 use serde::{Deserialize, Serialize};
 use ssh_core::Profile;
@@ -24,6 +24,7 @@ pub struct TaskInfo {
     local: PathBuf,
     remote: PathBuf,
     partial: PathBuf,
+    group: Option<UploadGroup>,
     status: String,
     bytes: u64,
     total: u64,
@@ -49,6 +50,7 @@ impl Task {
             local: transfer.local.clone(),
             remote: transfer.remote.clone(),
             partial: transfer.partial_path().into(),
+            group: transfer.upload_group.clone(),
             status: "paused".into(),
             bytes: transfer.done,
             total: transfer.total,
@@ -242,7 +244,11 @@ impl Files {
                             }
                             TransferEvent::Auth { .. } => unreachable!(),
                         }
-                        task.info.clone()
+                        let info = task.info.clone();
+                        if info.direction == Direction::Upload && info.status == "complete" {
+                            inner.tasks.remove(&id);
+                        }
+                        info
                     };
                     files.notify(&info);
                     if finished {
@@ -458,6 +464,16 @@ pub fn sftp_local_upload_drives() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+pub async fn sftp_clipboard_paths() -> Result<Vec<PathBuf>, String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(crate::file_clipboard::read_paths)
+        .await
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
+#[tauri::command]
 pub async fn sftp_local_upload_directory(
     path: Option<PathBuf>,
 ) -> Result<hshell_sftp::LocalDirectory, String> {
@@ -591,7 +607,7 @@ pub async fn sftp_enqueue(
         }
         if inner.tasks.len() >= MAX_TRANSFERS {
             return Err(format!(
-                "最多保留 {MAX_TRANSFERS} 个任务，请先移除已完成任务"
+                "最多保留 {MAX_TRANSFERS} 个任务，请等待上传完成或移除不需要的任务"
             ));
         }
         let mut transfer = Transfer::new(

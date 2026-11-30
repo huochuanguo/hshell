@@ -597,3 +597,45 @@ button.upload-picker-row {
     gap: 6px;
   }
 }
+
+.files-paste-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 3px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
+.files-paste-menu button {
+  gap: 12px;
+}
+.files-paste-menu kbd {
+  color: var(--muted);
+}
+.transfer-group {
+  border-bottom: 1px solid var(--line);
+}
+.transfer-group summary {
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.transfer-group summary svg {
+  vertical-align: middle;
+}
+.transfer-group summary strong {
+  margin-inline: 6px 10px;
+  overflow-wrap: anywhere;
+}
+.transfer-group-status {
+  color: var(--muted);
+  font-size: 11px;
+}
+.transfer-group-files {
+  padding-inline-start: 16px;
+}
+.transfer-group-files > .transfer-row:last-child {
+  border-bottom: none;
+}

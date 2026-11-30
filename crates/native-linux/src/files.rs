@@ -2,13 +2,13 @@
 use crate::ui::{dialog_guard, dismiss, entry, icon_button, job, label};
 use gtk::{glib, prelude::*};
 use hshell_sftp::{
-    BrowseRequest, Browser, BrowserEvent, Direction, Entry, Transfer, TransferEvent, UploadPreview,
-    WorkerControl, MAX_TRANSFERS,
+    BrowseRequest, Browser, BrowserEvent, Direction, Entry, Transfer, TransferEvent, UploadGroup,
+    UploadPreview, WorkerControl, MAX_TRANSFERS, MAX_UPLOAD_ENTRIES,
 };
 use ssh_core::{Profile, SubsystemAuthentication};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc,
@@ -154,6 +154,38 @@ struct Task {
     last: (u64, Instant),
 }
 
+struct FolderTask {
+    row: gtk::ListBoxRow,
+    files: gtk::ListBox,
+    summary: gtk::Label,
+}
+
+fn local_file_uris<'a>(uris: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
+    uris.into_iter()
+        .filter_map(|uri| {
+            let (path, host) = glib::filename_from_uri(uri).ok()?;
+            (path.is_absolute()
+                && host
+                    .as_deref()
+                    .is_none_or(|host| host.eq_ignore_ascii_case("localhost")))
+            .then_some(path)
+        })
+        .take(MAX_UPLOAD_ENTRIES + 1)
+        .collect()
+}
+
+fn copied_file_paths(data: &[u8]) -> Vec<PathBuf> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Vec::new();
+    };
+    let mut lines = text.trim_end_matches('\0').lines();
+    if matches!(lines.next(), Some("copy" | "cut")) {
+        local_file_uris(lines)
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FilePosition {
     path: PathBuf,
@@ -175,8 +207,10 @@ pub struct FilePane {
     loading: Cell<bool>,
     listed: Cell<bool>,
     choosing: Cell<bool>,
+    pointer_in_files: Cell<bool>,
     uploading: Cell<bool>,
     upload_notice: RefCell<Option<String>>,
+    upload_refresh: Cell<bool>,
     path: RefCell<PathBuf>,
     pending_position: RefCell<Option<FilePosition>>,
     last_position: RefCell<Option<FilePosition>>,
@@ -191,6 +225,7 @@ pub struct FilePane {
     tree: gtk::TreeView,
     entries: RefCell<Vec<Entry>>,
     tasks: RefCell<Vec<Task>>,
+    groups: RefCell<BTreeMap<String, FolderTask>>,
     tasks_changed: Box<dyn Fn(usize, usize)>,
     queue: gtk::ListBox,
     queue_title: gtk::Label,
@@ -353,6 +388,9 @@ impl FilePane {
         root.pack_start(&queue_title, false, false, 4);
         let queue = gtk::ListBox::new();
         queue.set_selection_mode(gtk::SelectionMode::None);
+        let empty = label("暂无传输任务", "dim");
+        empty.show();
+        queue.set_placeholder(Some(&empty));
         let queue_scroll =
             gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         queue_scroll.set_size_request(-1, 160);
@@ -375,8 +413,10 @@ impl FilePane {
             loading: Cell::new(false),
             listed: Cell::new(false),
             choosing: Cell::new(false),
+            pointer_in_files: Cell::new(false),
             uploading: Cell::new(false),
             upload_notice: RefCell::new(None),
+            upload_refresh: Cell::new(false),
             path: RefCell::new(PathBuf::from(".")),
             pending_position: RefCell::new(None),
             last_position: RefCell::new(None),
@@ -391,6 +431,7 @@ impl FilePane {
             tree,
             entries: RefCell::new(Vec::new()),
             tasks: RefCell::new(Vec::new()),
+            groups: RefCell::new(BTreeMap::new()),
             tasks_changed: Box::new(tasks_changed),
             queue,
             queue_title,
@@ -471,18 +512,7 @@ impl FilePane {
                 {
                     return;
                 }
-                let files = data
-                    .uris()
-                    .iter()
-                    .filter_map(|uri| {
-                        let (path, host) = glib::filename_from_uri(uri).ok()?;
-                        (path.is_absolute()
-                            && host
-                                .as_deref()
-                                .is_none_or(|host| host.eq_ignore_ascii_case("localhost")))
-                        .then_some(path)
-                    })
-                    .collect();
+                let files = local_file_uris(data.uris().iter().map(|uri| uri.as_str()));
                 let generation = pane.generation.get();
                 let weak = Rc::downgrade(&pane);
                 glib::idle_add_local_once(move || {
@@ -493,6 +523,47 @@ impl FilePane {
                     }
                 });
             });
+        pane.tree.add_events(
+            gtk::gdk::EventMask::ENTER_NOTIFY_MASK | gtk::gdk::EventMask::LEAVE_NOTIFY_MASK,
+        );
+        let weak = Rc::downgrade(&pane);
+        pane.tree.connect_enter_notify_event(move |_, _| {
+            if let Some(pane) = weak.upgrade() {
+                pane.pointer_in_files.set(true);
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.tree.connect_leave_notify_event(move |_, event| {
+            if event.detail() != gtk::gdk::NotifyType::Inferior {
+                if let Some(pane) = weak.upgrade() {
+                    pane.pointer_in_files.set(false);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.tree.connect_button_press_event(move |_, event| {
+            let Some(pane) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if event.button() != 3 {
+                return glib::Propagation::Proceed;
+            }
+            let menu = gtk::Menu::new();
+            let paste = gtk::MenuItem::with_label("粘贴并上传");
+            paste.set_sensitive(pane.can_paste());
+            let weak = Rc::downgrade(&pane);
+            paste.connect_activate(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.paste_upload();
+                }
+            });
+            menu.append(&paste);
+            menu.show_all();
+            menu.popup_at_pointer(Some(event));
+            glib::Propagation::Stop
+        });
         let weak = Rc::downgrade(&pane);
         copy_path.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
@@ -620,6 +691,7 @@ impl FilePane {
     }
 
     pub fn hide(&self) {
+        self.pointer_in_files.set(false);
         self.root.hide();
         self.listed.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
@@ -628,6 +700,7 @@ impl FilePane {
         self.loading.set(false);
         self.pending_position.borrow_mut().take();
         self.upload_notice.borrow_mut().take();
+        self.upload_refresh.set(false);
         self.update_upload_button();
     }
     pub fn stop(&self) {
@@ -693,6 +766,7 @@ impl FilePane {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         if self.request(BrowseRequest::List { generation, path }) {
+            self.upload_refresh.set(false);
             if self.listed.get() {
                 self.last_position.replace(self.position());
             }
@@ -859,6 +933,7 @@ impl FilePane {
                             self.listed.set(true);
                             self.address.set_text(&path.to_string_lossy());
                             if self.path.replace(path.clone()) != path {
+                                self.upload_refresh.set(false);
                                 self.search.set_text("");
                             }
                             if let Some(position) = self
@@ -948,6 +1023,9 @@ impl FilePane {
             self.transfer_event(&id, event);
         }
         self.schedule();
+        if self.upload_refresh.get() && self.can_paste() {
+            self.refresh();
+        }
     }
     fn authenticate(
         &self,
@@ -1115,10 +1193,73 @@ impl FilePane {
     fn set_uploading(&self, active: bool) {
         self.uploading.set(active);
         self.update_upload_button();
+        if !active && self.upload_refresh.get() {
+            let _ = self.wake.send(());
+        }
     }
     fn set_choosing(&self, active: bool) {
         self.choosing.set(active);
         self.update_upload_button();
+        if !active && self.upload_refresh.get() {
+            let _ = self.wake.send(());
+        }
+    }
+    fn can_paste(&self) -> bool {
+        self.can_transfer() && !self.uploading.get() && !self.choosing.get()
+    }
+    pub(crate) fn paste_shortcut(self: &Rc<Self>) -> bool {
+        if !self.tree.is_mapped() {
+            return false;
+        }
+        let focus = self.window.focused_widget();
+        if focus
+            .as_ref()
+            .is_some_and(|widget| widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>())
+            || !(focus.as_ref() == Some(self.tree.upcast_ref::<gtk::Widget>())
+                || self.pointer_in_files.get())
+        {
+            return false;
+        }
+        self.paste_upload();
+        true
+    }
+    fn paste_upload(self: &Rc<Self>) {
+        if !self.can_paste() {
+            return;
+        }
+        self.set_choosing(true);
+        let generation = self.generation.get();
+        let weak = Rc::downgrade(self);
+        let finish = move |paths: Vec<PathBuf>| {
+            let Some(pane) = weak.upgrade() else { return };
+            pane.set_choosing(false);
+            if !pane.can_transfer() || pane.generation.get() != generation {
+                return;
+            }
+            if paths.is_empty() {
+                pane.status
+                    .set_text("剪贴板中没有可上传的本地文件或文件夹。");
+            } else {
+                pane.upload_paths(paths, generation);
+            }
+        };
+        // GNOME 文件管理器使用专用格式；其他文件管理器常提供标准 URI 列表。
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        let target = gtk::gdk::Atom::intern("x-special/gnome-copied-files");
+        clipboard.request_contents(&target, move |clipboard, data| {
+            let paths = if (1..=8 * 1024 * 1024).contains(&data.length()) {
+                copied_file_paths(&data.data())
+            } else {
+                Vec::new()
+            };
+            if paths.is_empty() {
+                clipboard.request_uris(move |_, uris| {
+                    finish(local_file_uris(uris.iter().map(|uri| uri.as_str())));
+                });
+            } else {
+                finish(paths);
+            }
+        });
     }
     fn upload(self: &Rc<Self>) {
         if !self.can_transfer() || self.uploading.get() || self.choosing.get() {
@@ -1364,7 +1505,7 @@ impl FilePane {
         }
         if self.tasks.borrow().len() + self.creating.get() + files.len() > MAX_TRANSFERS {
             self.status.set_text(&format!(
-                "传输队列最多 {MAX_TRANSFERS} 条，请先移除已完成任务"
+                "传输队列最多 {MAX_TRANSFERS} 条，请等待上传完成或移除不需要的任务"
             ));
             return;
         }
@@ -1423,6 +1564,55 @@ impl FilePane {
             },
         );
     }
+    fn group_files(&self, group: &UploadGroup, profile: &Profile) -> gtk::ListBox {
+        self.groups
+            .borrow_mut()
+            .entry(group.id.clone())
+            .or_insert_with(|| {
+                let row = gtk::ListBoxRow::new();
+                let expand = gtk::Expander::new(None);
+                let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let remote = group.remote.to_string_lossy();
+                let name = label(remote.rsplit('/').next().unwrap_or(&remote), "heading");
+                name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                name.set_tooltip_text(Some(&format!("{}\n{remote}", profile.name)));
+                header.pack_start(
+                    &gtk::Image::from_icon_name(Some("folder-symbolic"), gtk::IconSize::Menu),
+                    false,
+                    false,
+                    0,
+                );
+                header.pack_start(&name, true, true, 0);
+                let summary = label("", "dim");
+                header.pack_start(&summary, false, false, 0);
+                expand.set_label_widget(Some(&header));
+                expand.set_margin_top(5);
+                expand.set_margin_bottom(5);
+                let files = gtk::ListBox::new();
+                files.set_margin_start(16);
+                files.set_selection_mode(gtk::SelectionMode::None);
+                expand.add(&files);
+                row.add(&expand);
+                self.queue.add(&row);
+                row.show_all();
+                FolderTask {
+                    row,
+                    files,
+                    summary,
+                }
+            })
+            .files
+            .clone()
+    }
+    fn detach_task(&self, task: &Task) {
+        if let Some(group) = &task.transfer.upload_group {
+            if let Some(group) = self.groups.borrow().get(&group.id) {
+                group.files.remove(&task.row);
+            }
+        } else {
+            self.queue.remove(&task.row);
+        }
+    }
     fn add_task(self: &Rc<Self>, transfer: Transfer, start: bool) {
         let row = gtk::ListBoxRow::new();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1430,11 +1620,23 @@ impl FilePane {
         body.set_margin_bottom(6);
         row.add(&body);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let remote = transfer.remote.to_string_lossy();
         let filename = transfer
-            .local
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+            .upload_group
+            .as_ref()
+            .and_then(|group| {
+                remote
+                    .strip_prefix(group.remote.to_str()?)?
+                    .strip_prefix('/')
+            })
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| {
+                transfer
+                    .local
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            });
         let title = label(
             &format!(
                 "{} · {filename}",
@@ -1521,7 +1723,7 @@ impl FilePane {
                         if let Err(error) = result { p.status.set_text(&error); return; }
                         let mut tasks = p.tasks.borrow_mut();
                         if let Some(index) = tasks.iter().position(|t| t.transfer.id == task_id) {
-                            let task = tasks.remove(index); p.queue.remove(&task.row);
+                            p.detach_task(&tasks.remove(index));
                         }
                         drop(tasks);
                         p.report_tasks();
@@ -1530,7 +1732,11 @@ impl FilePane {
             }
         });
         row.show_all();
-        self.queue.add(&row);
+        let container = transfer.upload_group.as_ref().map_or_else(
+            || self.queue.clone(),
+            |group| self.group_files(group, &transfer.profile),
+        );
+        container.add(&row);
         self.tasks.borrow_mut().push(Task {
             transfer,
             state: if start { State::Queued } else { State::Paused },
@@ -1543,18 +1749,39 @@ impl FilePane {
             remove,
             last: (0, Instant::now()),
         });
-        self.report_tasks();
         self.ensure_poll();
     }
     fn report_tasks(&self) {
         let tasks = self.tasks.borrow();
-        (self.tasks_changed)(
-            tasks.len(),
-            tasks
-                .iter()
-                .filter(|task| matches!(task.state, State::Running | State::Queued))
-                .count(),
-        );
+        let mut counts = BTreeMap::new();
+        let mut active = 0;
+        for task in tasks.iter() {
+            active += usize::from(matches!(task.state, State::Running | State::Queued));
+            if let Some(group) = &task.transfer.upload_group {
+                let (total, running, paused) = counts.entry(&group.id).or_insert((0, 0, 0));
+                *total += 1;
+                *running += usize::from(task.state == State::Running);
+                *paused += usize::from(task.state == State::Paused);
+            }
+        }
+        self.groups.borrow_mut().retain(|id, group| {
+            let Some((total, running, paused)) = counts.get(id) else {
+                self.queue.remove(&group.row);
+                return false;
+            };
+            let mut text = format!("剩余 {total} 项");
+            if *running > 0 {
+                text.push_str(&format!(" · {running} 进行中"));
+            }
+            if *paused > 0 {
+                text.push_str(&format!(" · {paused} 待处理"));
+            }
+            if group.summary.text() != text {
+                group.summary.set_text(&text);
+            }
+            true
+        });
+        (self.tasks_changed)(tasks.len(), active);
     }
     fn schedule(&self) {
         if self.closed.get() {
@@ -1620,9 +1847,11 @@ impl FilePane {
             return;
         }
         let mut tasks = self.tasks.borrow_mut();
-        let Some(task) = tasks.iter_mut().find(|task| task.transfer.id == id) else {
+        let Some(index) = tasks.iter().position(|task| task.transfer.id == id) else {
             return;
         };
+        let task = &mut tasks[index];
+        let mut auto_remove = false;
         let mut refresh = false;
         match event {
             TransferEvent::Progress(progress) => {
@@ -1668,11 +1897,14 @@ impl FilePane {
                                     && profile.username == target.username
                                     && profile.port == target.port
                             });
-                        task.state = State::Complete;
-                        task.progress.set_fraction(1.0);
-                        task.detail.set_text("传输完成");
-                        task.action.set_sensitive(false);
-                        task.remove.set_sensitive(true);
+                        auto_remove = task.transfer.direction == Direction::Upload;
+                        if !auto_remove {
+                            task.state = State::Complete;
+                            task.progress.set_fraction(1.0);
+                            task.detail.set_text("传输完成");
+                            task.action.set_sensitive(false);
+                            task.remove.set_sensitive(true);
+                        }
                     }
                     Err(error) => {
                         task.state = State::Paused;
@@ -1684,10 +1916,12 @@ impl FilePane {
             }
             _ => {}
         }
+        if auto_remove {
+            self.detach_task(&tasks.remove(index));
+        }
         drop(tasks);
-        self.report_tasks();
-        if refresh && !self.loading.get() && !self.uploading.get() {
-            self.refresh();
+        if refresh {
+            self.upload_refresh.set(true);
         }
     }
 }
@@ -1851,8 +2085,8 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
         }
         action.emit_clicked();
         until_with_timeout(
-            || pane.tasks.borrow().last().unwrap().state == State::Complete,
-            "Restored GUI transfer did not finish",
+            || pane.tasks.borrow().is_empty(),
+            "Restored GUI upload did not auto-clear",
             Duration::from_secs(60),
         )
         .await?;
@@ -1943,13 +2177,38 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
     let target = root.join("data/上传目录/子目录");
     std::fs::create_dir_all(nested.join("空目录")).map_err(|e| e.to_string())?;
     std::fs::write(nested.join("中文.txt"), "GTK 文件夹上传").map_err(|e| e.to_string())?;
-    pane.upload_paths(vec![folder], pane.generation.get());
+    let individual = root.join("粘贴单文件.txt");
+    std::fs::write(&individual, "GTK 剪贴板文件上传").map_err(|e| e.to_string())?;
+    let folder_uri = glib::filename_to_uri(&folder, None).map_err(|e| e.to_string())?;
+    let file_uri = glib::filename_to_uri(&individual, None).map_err(|e| e.to_string())?;
+    let payload = format!("copy\n{folder_uri}\n{file_uri}");
+    let format = "x-special/gnome-copied-files";
+    let atom = gdk::Atom::intern(format);
+    if !clipboard.set_with_data(
+        &[gtk::TargetEntry::new(format, gtk::TargetFlags::empty(), 0)],
+        move |_, data, _| {
+            data.set(&atom, 8, payload.as_bytes());
+        },
+    ) {
+        return Err("无法设置文件剪贴板探针".into());
+    }
+    pane.paste_upload();
     until(
-        || target.join("中文.txt").is_file() && !pane.loading.get() && !pane.uploading.get(),
-        "Directory upload did not finish",
+        || {
+            target.join("中文.txt").is_file()
+                && root.join("data/粘贴单文件.txt").is_file()
+                && !pane.loading.get()
+                && !pane.uploading.get()
+                && pane.tasks.borrow().is_empty()
+                && pane.groups.borrow().is_empty()
+        },
+        "粘贴上传没有完成或成功任务没有自动清理",
     )
     .await?;
+    clipboard.clear();
     if !target.join("空目录").is_dir()
+        || std::fs::read_to_string(root.join("data/粘贴单文件.txt")).map_err(|e| e.to_string())?
+            != "GTK 剪贴板文件上传"
         || std::fs::read_to_string(target.join("中文.txt")).map_err(|e| e.to_string())?
             != "GTK 文件夹上传"
         || !pane
@@ -2079,8 +2338,14 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
     client.open_files(&tab);
     action.emit_clicked();
     until_with_timeout(
-        || pane.tasks.borrow().last().unwrap().state == State::Complete,
-        "Resume did not finish",
+        || {
+            pane.tasks
+                .borrow()
+                .iter()
+                .all(|task| task.transfer.direction == Direction::Download)
+                && root.join("data/gui-pause").is_file()
+        },
+        "Resumed upload did not auto-clear",
         Duration::from_secs(60),
     )
     .await?;
@@ -2143,6 +2408,28 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
         "Close during transfer did not finish",
     )
     .await?;
-    let output = serde_json::json!({"phase":"complete","largeDirectory":10000,"folderUpload":true,"filenameFilterAndCopy":true,"directoryTickP95Ms":p95(&directory_ticks),"inputP95Ms":p95(&input),"inputSamples":input.len(),"scrollTickP95Ms":p95(&scroll_ticks),"simultaneousTransferTicks":simultaneous,"transferredMiB":1536,"pauseResume":true,"exitDuringTransfer":true,"hiddenIdleTimerStopped":true,"minimumTerminalWidth":terminal_width,"notes":"Synthetic GTK keyboard/scroll events to real SSH; echo ends at VTE parsing, scroll timing is main-loop scheduling, not physical display latency."});
+    let output = serde_json::json!({"phase":"complete","largeDirectory":10000,"folderUpload":true,"clipboardUpload":true,"successfulUploadAutoClear":true,"filenameFilterAndCopy":true,"directoryTickP95Ms":p95(&directory_ticks),"inputP95Ms":p95(&input),"inputSamples":input.len(),"scrollTickP95Ms":p95(&scroll_ticks),"simultaneousTransferTicks":simultaneous,"transferredMiB":1536,"pauseResume":true,"exitDuringTransfer":true,"hiddenIdleTimerStopped":true,"minimumTerminalWidth":terminal_width,"notes":"Synthetic GTK keyboard/scroll events to real SSH; echo ends at VTE parsing, scroll timing is main-loop scheduling, not physical display latency."});
     std::fs::write(result, output.to_string()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_accepts_only_local_file_uris() {
+        let data = b"copy\r\nfile:///tmp/%E4%B8%AD%20file.txt\r\nfile://localhost/tmp/folder\nfile://remote/tmp/refuse\nsftp://localhost/tmp/refuse\n\0";
+        assert_eq!(
+            copied_file_paths(data),
+            vec![
+                PathBuf::from("/tmp/中 file.txt"),
+                PathBuf::from("/tmp/folder")
+            ]
+        );
+        assert!(copied_file_paths(b"file:///tmp/plain-text.txt").is_empty());
+        assert_eq!(
+            copied_file_paths(b"cut\nfile:///tmp/folder"),
+            vec![PathBuf::from("/tmp/folder")]
+        );
+    }
 }

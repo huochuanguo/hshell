@@ -1800,6 +1800,16 @@ impl Client {
                 .keyval()
                 .to_unicode()
                 .map(|key| key.to_ascii_lowercase());
+            if !alt
+                && ((ctrl && key == Some('v'))
+                    || (shift && event.keyval() == gdk::keys::constants::Insert))
+            {
+                if let Some(pane) = client.files.borrow().as_ref().cloned() {
+                    if pane.paste_shortcut() {
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
             if ctrl && shift {
                 match key {
                     Some('k') => client.quick_host.grab_focus(),
