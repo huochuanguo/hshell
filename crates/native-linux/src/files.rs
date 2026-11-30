@@ -2,8 +2,9 @@
 use crate::ui::{dialog_guard, dismiss, entry, icon_button, job, label};
 use gtk::{glib, prelude::*};
 use hshell_sftp::{
-    BrowseRequest, Browser, BrowserEvent, Direction, Entry, Transfer, TransferEvent, UploadGroup,
-    UploadPreview, WorkerControl, MAX_TRANSFERS, MAX_UPLOAD_ENTRIES,
+    BrowseRequest, Browser, BrowserEvent, Direction, Entry, Transfer, TransferEvent, TransferSlots,
+    UploadGroup, UploadPreview, WorkerControl, MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_UPLOADS,
+    MAX_TRANSFERS, MAX_UPLOAD_ENTRIES,
 };
 use ssh_core::{Profile, SubsystemAuthentication};
 use std::{
@@ -385,6 +386,9 @@ impl FilePane {
         status.set_line_wrap(true);
         browser_panel.pack_start(&status, false, false, 0);
         let queue_title = label("传输队列", "heading");
+        queue_title.set_tooltip_text(Some(&format!(
+            "上传最多 {MAX_CONCURRENT_UPLOADS} 路 · 下载最多 {MAX_CONCURRENT_DOWNLOADS} 路"
+        )));
         root.pack_start(&queue_title, false, false, 4);
         let queue = gtk::ListBox::new();
         queue.set_selection_mode(gtk::SelectionMode::None);
@@ -1788,15 +1792,14 @@ impl FilePane {
             return;
         }
         let mut tasks = self.tasks.borrow_mut();
-        let mut running = tasks
-            .iter()
-            .filter(|task| task.state == State::Running)
-            .count();
+        let mut slots = TransferSlots::from_running(
+            tasks
+                .iter()
+                .filter(|task| task.state == State::Running)
+                .map(|task| task.transfer.direction),
+        );
         for task in tasks.iter_mut() {
-            if running >= 2 {
-                break;
-            }
-            if task.state != State::Queued {
+            if task.state != State::Queued || !slots.try_reserve(task.transfer.direction) {
                 continue;
             }
             let (sender, receiver) = mpsc::sync_channel(8);
@@ -1816,8 +1819,8 @@ impl FilePane {
             task.detail.set_text("正在连接…");
             task.action.set_label("暂停");
             task.remove.set_sensitive(false);
-            running += 1;
         }
+        let running = slots.running();
         let pending = tasks
             .iter()
             .filter(|task| task.state == State::Queued)
@@ -1976,6 +1979,89 @@ async fn until_checkpoint(pane: &FilePane) -> Result<(), String> {
         "Interrupted transfer did not persist a partial checkpoint",
     )
     .await
+}
+
+#[cfg(feature = "native-probe")]
+async fn verify_transfer_slots(
+    pane: &Rc<FilePane>,
+    root: &Path,
+    profile: &Profile,
+) -> Result<(), String> {
+    let source = root.join("queue-source");
+    let payload = b"HShell SFTP queue fixture";
+    for path in [&source, &root.join("data/queue-download")] {
+        std::fs::write(path, payload).map_err(|e| e.to_string())?;
+    }
+    // 先放满上传队列，验证排在后面的下载仍能占用自己的名额。
+    for index in 0..=MAX_CONCURRENT_UPLOADS {
+        pane.add_task(
+            Transfer::new(
+                Direction::Upload,
+                profile.clone(),
+                source.clone(),
+                PathBuf::from(format!("/fixture/data/queue-upload-{index}")),
+                &pane.state_path,
+            )?,
+            true,
+        );
+    }
+    for index in 0..=MAX_CONCURRENT_DOWNLOADS {
+        pane.add_task(
+            Transfer::new(
+                Direction::Download,
+                profile.clone(),
+                root.join(format!("queue-downloaded-{index}")),
+                PathBuf::from("/fixture/data/queue-download"),
+                &pane.state_path,
+            )?,
+            true,
+        );
+    }
+    // 在主循环收到工作线程的完成事件之前检查第一轮调度结果。
+    pane.schedule();
+    for direction in [Direction::Upload, Direction::Download] {
+        let limit = match direction {
+            Direction::Upload => MAX_CONCURRENT_UPLOADS,
+            Direction::Download => MAX_CONCURRENT_DOWNLOADS,
+        };
+        let tasks = pane.tasks.borrow();
+        let actual = tasks
+            .iter()
+            .filter(|task| task.transfer.direction == direction)
+            .map(|task| &task.state);
+        let expected = std::iter::repeat_n(&State::Running, limit).chain([&State::Queued]);
+        if !actual.eq(expected) {
+            return Err(format!("{direction:?} 未按独立名额启动前 {limit} 个传输"));
+        }
+    }
+    crate::probe::until_with_timeout(
+        || pane.running() == 0,
+        "混合传输队列没有在名额释放后完成",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let uploads = (0..=MAX_CONCURRENT_UPLOADS).map(|i| root.join(format!("data/queue-upload-{i}")));
+    let downloads =
+        (0..=MAX_CONCURRENT_DOWNLOADS).map(|i| root.join(format!("queue-downloaded-{i}")));
+    for path in uploads.chain(downloads) {
+        if std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))? != payload {
+            return Err(format!("{}: 传输内容不一致", path.display()));
+        }
+    }
+    let mut tasks = pane.tasks.borrow_mut();
+    if tasks.len() != MAX_CONCURRENT_DOWNLOADS + 1
+        || tasks.iter().any(|task| {
+            task.state != State::Complete || task.transfer.direction != Direction::Download
+        })
+    {
+        return Err("完成后应仅保留成功的下载记录".into());
+    }
+    for task in tasks.drain(..) {
+        pane.detach_task(&task);
+    }
+    drop(tasks);
+    pane.report_tasks();
+    Ok(())
 }
 
 #[cfg(feature = "native-probe")]
@@ -2219,6 +2305,7 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
     {
         return Err("Directory upload did not preserve data or refresh the browser".into());
     }
+    verify_transfer_slots(&pane, &root, &profile).await?;
     let upload = root.join("gui-upload.local");
     let remote_source = root.join("data/gui-source");
     for path in [&upload, &remote_source] {
@@ -2408,7 +2495,7 @@ pub(crate) async fn verify(client: &Rc<crate::ui::Client>, result: &Path) -> Res
         "Close during transfer did not finish",
     )
     .await?;
-    let output = serde_json::json!({"phase":"complete","largeDirectory":10000,"folderUpload":true,"clipboardUpload":true,"successfulUploadAutoClear":true,"filenameFilterAndCopy":true,"directoryTickP95Ms":p95(&directory_ticks),"inputP95Ms":p95(&input),"inputSamples":input.len(),"scrollTickP95Ms":p95(&scroll_ticks),"simultaneousTransferTicks":simultaneous,"transferredMiB":1536,"pauseResume":true,"exitDuringTransfer":true,"hiddenIdleTimerStopped":true,"minimumTerminalWidth":terminal_width,"notes":"Synthetic GTK keyboard/scroll events to real SSH; echo ends at VTE parsing, scroll timing is main-loop scheduling, not physical display latency."});
+    let output = serde_json::json!({"phase":"complete","largeDirectory":10000,"folderUpload":true,"clipboardUpload":true,"successfulUploadAutoClear":true,"uploadConcurrency":MAX_CONCURRENT_UPLOADS,"downloadConcurrency":MAX_CONCURRENT_DOWNLOADS,"independentTransferQueues":true,"filenameFilterAndCopy":true,"directoryTickP95Ms":p95(&directory_ticks),"inputP95Ms":p95(&input),"inputSamples":input.len(),"scrollTickP95Ms":p95(&scroll_ticks),"simultaneousTransferTicks":simultaneous,"transferredMiB":1536,"pauseResume":true,"exitDuringTransfer":true,"hiddenIdleTimerStopped":true,"minimumTerminalWidth":terminal_width,"notes":"Synthetic GTK keyboard/scroll events to real SSH; echo ends at VTE parsing, scroll timing is main-loop scheduling, not physical display latency."});
     std::fs::write(result, output.to_string()).map_err(|e| e.to_string())
 }
 

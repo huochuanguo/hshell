@@ -154,7 +154,8 @@
               sshVersion: "Windows UI 夹具 · 无真实 SSH",
               configPath: "仅模拟数据，不读取用户配置",
             };
-          if (cmd === "sftp_tasks") return tasks;
+          if (cmd === "sftp_tasks")
+            return { tasks, uploadLimit: 6, downloadLimit: 2 };
           if (cmd === "plugin:path|join") return args.paths.join("\\");
           if (cmd === "start_session") {
             const terminal = args.onEvent;

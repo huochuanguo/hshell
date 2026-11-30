@@ -6,7 +6,7 @@ Gitee `origin` 保存源码，GitHub 公开镜像运行构建与发布。Ubuntu 
 
 1. 同步 `crates/native-linux/Cargo.toml`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、npm 版本与两个锁文件，新增 `docs/releases/版本号.md`，完成必要检查并提交。
 2. 在 Windows 打包，校验安装包内的版本和 SHA256。同步代码到两个远端后，为即将推送的版本标签创建 GitHub Release 草稿，上传 `.exe` 和 `.exe.sha256`。
-3. 推送 GitHub `vMAJOR.MINOR.PATCH` 标签，触发 `Release HShell`。工作流核对标签与两个平台版本并检查发布说明，然后在 Ubuntu 22.04 构建，验证 SFTP 故障恢复、双向续传、双路传输和终端响应。
+3. 推送 GitHub `vMAJOR.MINOR.PATCH` 标签，触发 `Release HShell`。工作流核对标签与两个平台版本并检查发布说明，然后在 Ubuntu 22.04 构建，验证 SFTP 故障恢复、双向续传、上传与下载并发配额和终端响应。
 4. Ubuntu 22.04、24.04 下载同一 `.deb`，校验、安装并验证正式窗口关闭和进程退出。
 5. 发布任务校验草稿里的 Windows 安装包以及 Ubuntu `.deb`，补齐 Ubuntu 两个附件，将草稿发布为正式 Release。任何检查失败都保留草稿，已正式发布的版本不能覆盖。
 

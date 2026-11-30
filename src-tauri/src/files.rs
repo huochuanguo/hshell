@@ -1,6 +1,7 @@
 use hshell_sftp::{
     remote_absolute, remote_join, BrowseRequest, Browser, BrowserEvent, Direction, Transfer,
-    TransferEvent, UploadGroup, UploadPreview, WorkerControl, MAX_TRANSFERS,
+    TransferEvent, TransferSlots, UploadGroup, UploadPreview, WorkerControl,
+    MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_UPLOADS, MAX_TRANSFERS,
 };
 use serde::{Deserialize, Serialize};
 use ssh_core::Profile;
@@ -178,20 +179,26 @@ impl Files {
         if inner.shutting_down {
             return;
         }
-        let running = inner.tasks.values().filter(|t| t.control.is_some()).count();
+        let Inner { tasks, queue, .. } = &mut *inner;
+        // 正在暂停的任务仍持有连接，收到结束事件后才释放名额。
+        let mut slots = TransferSlots::from_running(
+            tasks
+                .values()
+                .filter(|task| task.control.is_some())
+                .map(|task| task.transfer.direction),
+        );
         let mut ids = Vec::new();
-        while ids.len() < 2usize.saturating_sub(running) {
-            let Some(id) = inner.queue.pop_front() else {
-                break;
+        // 某一方向满载时保留其排队顺序，但让后面的另一方向先启动。
+        queue.retain(|id| {
+            let Some(task) = tasks.get(id).filter(|task| task.info.status == "queued") else {
+                return false;
             };
-            if inner
-                .tasks
-                .get(&id)
-                .is_some_and(|task| task.info.status == "queued")
-            {
-                ids.push(id);
+            if !slots.try_reserve(task.transfer.direction) {
+                return true;
             }
-        }
+            ids.push(id.clone());
+            false
+        });
         for id in ids {
             let task = inner.tasks.get_mut(&id).unwrap();
             task.info.status = "running".into();
@@ -436,13 +443,25 @@ pub fn sftp_auth(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSnapshot {
+    tasks: Vec<TaskInfo>,
+    upload_limit: usize,
+    download_limit: usize,
+}
+
 #[tauri::command]
-pub fn sftp_tasks(files: State<Files>) -> Result<Vec<TaskInfo>, String> {
+pub fn sftp_tasks(files: State<Files>) -> Result<TaskSnapshot, String> {
     let inner = files.inner.lock().unwrap();
     if let Some(error) = &inner.restore_error {
         return Err(error.clone());
     }
-    Ok(inner.tasks.values().map(|task| task.info.clone()).collect())
+    Ok(TaskSnapshot {
+        tasks: inner.tasks.values().map(|task| task.info.clone()).collect(),
+        upload_limit: MAX_CONCURRENT_UPLOADS,
+        download_limit: MAX_CONCURRENT_DOWNLOADS,
+    })
 }
 
 #[tauri::command]

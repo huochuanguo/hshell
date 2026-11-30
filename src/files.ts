@@ -60,6 +60,11 @@ interface Task {
   verifying: boolean;
   error: string | null;
 }
+interface TaskSnapshot {
+  tasks: Task[];
+  uploadLimit: number;
+  downloadLimit: number;
+}
 interface UploadPreview {
   id: string;
   files: number;
@@ -210,7 +215,7 @@ export class FilesPane {
       <div class="files-paste-menu" popover><button type="button" class="dark-button" data-action="paste-upload">粘贴并上传 <kbd>Ctrl+V</kbd></button></div>
       <div class="files-selection"><button class="dark-button" data-action="copy-path">复制路径</button><button class="dark-button" data-action="rename">重命名</button><button class="dark-button" data-action="remove">删除</button><span></span></div>
       </div>
-      <div class="transfers-heading"><strong>传输任务</strong><span>最多两路</span></div><div class="transfer-list" aria-label="传输任务"></div>
+      <div class="transfers-heading"><strong>传输任务</strong><span class="transfer-limits"></span></div><div class="transfer-list" aria-label="传输任务"></div>
       <p class="files-note">关闭文件标签后传输继续。退出保留断点，重新打开后手动继续。</p>`;
     this.nameDialog = document.createElement("dialog");
     this.nameDialog.className = "file-name-dialog";
@@ -507,7 +512,10 @@ export class FilesPane {
     await getCurrentWebview().onDragDropEvent(({ payload }) =>
       this.dragDrop(payload),
     );
-    const tasks = await invoke<Task[]>("sftp_tasks");
+    const { tasks, uploadLimit, downloadLimit } =
+      await invoke<TaskSnapshot>("sftp_tasks");
+    this.el(".transfer-limits").textContent =
+      `上传最多 ${uploadLimit} 路 · 下载最多 ${downloadLimit} 路`;
     for (const task of tasks) {
       if (!seen?.has(task.id)) {
         this.tasks.set(task.id, task);

@@ -23,6 +23,7 @@ const { chromium } = require(
     await page.locator("#session-status").getByText("会话运行中").waitFor();
     await page.locator("#toggle-files").click();
     const pane = page.locator("#files-pane");
+    await pane.getByText("上传最多 6 路 · 下载最多 2 路", { exact: true }).waitFor();
     await pane.locator(".file-row").first().waitFor();
     const list = pane.getByRole("listbox");
     const path = pane.getByRole("textbox", { name: "远程 Unix 目录" });
