@@ -1,8 +1,13 @@
-use crate::{Connection, Entry, PreparedUpload, Progress, Transfer, UploadPlan, UploadPreview};
+use crate::{
+    Connection, Direction, Entry, PreparedUpload, Progress, Transfer, UploadPlan, UploadPreview,
+    MAX_CONCURRENT_UPLOADS,
+};
 use ssh_core::{Profile, SessionEvent, SubsystemAuthentication};
 use std::{
+    cell::Cell,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread::ThreadId,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -270,64 +275,282 @@ pub enum TransferEvent {
     Finished(Box<Transfer>, Result<(), String>),
 }
 
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const PAUSED: &str = "已暂停，可继续传输";
+
+struct TransferJob {
+    transfer: Transfer,
+    cancel: CancellationToken,
+    auth: Arc<Mutex<Option<SubsystemAuthentication>>>,
+    sink: Arc<dyn Fn(TransferEvent) -> bool + Send + Sync>,
+}
+
+impl TransferJob {
+    fn finish(self, result: Result<(), String>) {
+        self.auth.lock().unwrap().take();
+        (self.sink)(TransferEvent::Finished(Box::new(self.transfer), result));
+    }
+}
+
+struct IdleUpload {
+    thread: ThreadId,
+    profile: Profile,
+    expires_at: tokio::time::Instant,
+    sender: oneshot::Sender<TransferJob>,
+}
+
+struct UploadPool {
+    profiles_path: PathBuf,
+    idle: Mutex<Vec<IdleUpload>>,
+    stopped: CancellationToken,
+}
+
+fn same_login(left: &Profile, right: &Profile) -> bool {
+    left.id == right.id
+        && left.host == right.host
+        && left.port == right.port
+        && left.username == right.username
+        && left.identity_file == right.identity_file
+        && left.password_saved == right.password_saved
+}
+
+/// 客户端调度器继续控制并发，连接池只在同一登录配置的上传之间交接空闲连接。
+#[derive(Clone)]
+pub struct TransferWorkers(Arc<UploadPool>);
+
+impl TransferWorkers {
+    pub fn new(profiles_path: PathBuf) -> Self {
+        Self(Arc::new(UploadPool {
+            profiles_path,
+            idle: Mutex::default(),
+            stopped: CancellationToken::new(),
+        }))
+    }
+
+    pub fn start(
+        &self,
+        transfer: Transfer,
+        sink: impl Fn(TransferEvent) -> bool + Send + Sync + 'static,
+    ) -> WorkerControl {
+        let (control, mut job) = transfer_job(transfer, sink, self.0.stopped.child_token());
+        let pool = if job.transfer.direction == Direction::Upload {
+            let mut idle = self.0.idle.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            idle.retain(|entry| entry.expires_at > now);
+            if let Some(index) = idle
+                .iter()
+                .rposition(|entry| same_login(&entry.profile, &job.transfer.profile))
+            {
+                match idle.remove(index).sender.send(job) {
+                    Ok(()) => return control,
+                    Err(returned) => job = returned,
+                }
+            } else if !idle.is_empty() {
+                // 切换目标时优先回收一条旧连接，不为闲置主机继续保留名额。
+                idle.remove(0);
+            }
+            Arc::downgrade(&self.0)
+        } else {
+            Weak::new()
+        };
+        spawn_transfer(job, self.0.profiles_path.clone(), pool);
+        control
+    }
+
+    pub fn stop(&self) {
+        self.0.stopped.cancel();
+        self.0.idle.lock().unwrap().clear();
+    }
+}
+
+fn transfer_job(
+    transfer: Transfer,
+    sink: impl Fn(TransferEvent) -> bool + Send + Sync + 'static,
+    cancel: CancellationToken,
+) -> (WorkerControl, TransferJob) {
+    let control = WorkerControl {
+        cancel,
+        auth: Arc::default(),
+    };
+    let job = TransferJob {
+        transfer,
+        cancel: control.cancel.clone(),
+        auth: control.auth.clone(),
+        sink: Arc::new(sink),
+    };
+    (control, job)
+}
+
 pub fn start_transfer(
-    mut transfer: Transfer,
+    transfer: Transfer,
     profiles_path: PathBuf,
     sink: impl Fn(TransferEvent) -> bool + Send + Sync + 'static,
 ) -> WorkerControl {
-    let control = WorkerControl::new();
-    let cancel = control.cancel.clone();
-    let slot = control.auth.clone();
-    let sink = Arc::new(sink);
+    let (control, job) = transfer_job(transfer, sink, CancellationToken::new());
+    spawn_transfer(job, profiles_path, Weak::new());
+    control
+}
+
+fn register_idle_upload(
+    pool: &Weak<UploadPool>,
+    profile: &Profile,
+    thread: ThreadId,
+    expires_at: tokio::time::Instant,
+) -> Option<oneshot::Receiver<TransferJob>> {
+    let pool = pool.upgrade()?;
+    let mut idle = pool.idle.lock().unwrap();
+    if pool.stopped.is_cancelled() {
+        return None;
+    }
+    let (sender, receiver) = oneshot::channel();
+    if idle.len() == MAX_CONCURRENT_UPLOADS {
+        idle.remove(0);
+    }
+    idle.push(IdleUpload {
+        thread,
+        profile: profile.clone(),
+        expires_at,
+        sender,
+    });
+    Some(receiver)
+}
+
+async fn next_upload(
+    pool: &Weak<UploadPool>,
+    thread: ThreadId,
+    mut receiver: oneshot::Receiver<TransferJob>,
+    deadline: tokio::time::Instant,
+) -> Option<TransferJob> {
+    match tokio::time::timeout_at(deadline, &mut receiver).await {
+        Ok(job) => job.ok(),
+        Err(_) => {
+            // 超时与调度同时发生时，已交接的任务必须继续完成，不能丢失任务事件。
+            receiver.close();
+            if let Some(pool) = pool.upgrade() {
+                pool.idle
+                    .lock()
+                    .unwrap()
+                    .retain(|entry| entry.thread != thread);
+            }
+            receiver.try_recv().ok()
+        }
+    }
+}
+
+fn spawn_transfer(job: TransferJob, profiles_path: PathBuf, pool: Weak<UploadPool>) {
     let active = ActiveWorker::new();
     std::thread::spawn(move || {
         let _active = active;
-        let setup = (|| {
-            let auth_sink = sink.clone();
-            let (command, auth) = ssh_core::sftp_command(
-                &transfer.profile,
-                password(&transfer.profile, &profiles_path)?,
-                move |event| {
-                    if let SessionEvent::Auth {
-                        request_id,
-                        prompt,
-                        confirm,
-                    } = event
-                    {
-                        auth_sink(TransferEvent::Auth {
-                            id: request_id,
-                            prompt,
-                            confirm,
-                        })
-                    } else {
-                        false
-                    }
-                },
-            )?;
-            *slot.lock().unwrap() = Some(auth.clone());
-            Ok::<_, String>((runtime()?, command, auth))
-        })();
-        let result=match setup {
-            Err(error)=>Err(error),
-            Ok((runtime,command,auth))=>runtime.block_on(async {
-                let connection=tokio::select! {_=cancel.cancelled()=>return Err("已暂停，可继续传输".into()),result=Connection::open(command,auth)=>result?};
-                let last_activity=Arc::new(Mutex::new(Instant::now()));let activity=last_activity.clone();
-                let mut last_report=Instant::now()-Duration::from_secs(1);
-                let transfer_future=transfer.run(&connection,|progress| {
-                    *activity.lock().unwrap()=Instant::now();
-                    if last_report.elapsed()>=Duration::from_millis(200) || progress.bytes==progress.total {
-                        if !sink(TransferEvent::Progress(progress)) {cancel.cancel();}
-                        last_report=Instant::now();
-                    }
-                });
-                let watchdog=async {loop {tokio::time::sleep(Duration::from_secs(1)).await;if last_activity.lock().unwrap().elapsed()>Duration::from_secs(30) {break;}}};
-                let result=tokio::select! {result=transfer_future=>result,_=cancel.cancelled()=>Err("已暂停，可继续传输".into()),_=watchdog=>Err("传输超过 30 秒无响应，已保留断点，请恢复传输".into())};
-                connection.close().await;
-                result
-            }),
-        };
-        slot.lock().unwrap().take();
-        sink(TransferEvent::Finished(Box::new(transfer), result));
+        match runtime() {
+            Ok(runtime) => runtime.block_on(run_transfers(job, &profiles_path, pool)),
+            Err(error) => job.finish(Err(error)),
+        }
     });
-    control
+}
+
+async fn run_transfers(
+    mut job: TransferJob,
+    profiles_path: &std::path::Path,
+    pool: Weak<UploadPool>,
+) {
+    let thread = std::thread::current().id();
+    let mut connection: Option<Connection> = None;
+    loop {
+        let result = async {
+            if job.cancel.is_cancelled() {
+                return Err(PAUSED.into());
+            }
+            job.transfer.profile.validate()?;
+            if connection
+                .as_mut()
+                .is_some_and(|connection| !connection.is_running())
+            {
+                connection.take().unwrap().close().await;
+            }
+            if connection.is_none() {
+                connection = Some(open_transfer_connection(&job, profiles_path).await?);
+            }
+            run_transfer(&mut job, connection.as_ref().unwrap()).await
+        }
+        .await;
+        // 失败、超时和暂停都可能遗留未完成的 SFTP 请求，下一个任务不得复用该连接。
+        let deadline = tokio::time::Instant::now() + UPLOAD_IDLE_TIMEOUT;
+        let idle = if result.is_ok() && !job.cancel.is_cancelled() {
+            register_idle_upload(&pool, &job.transfer.profile, thread, deadline)
+        } else {
+            None
+        };
+        if let Some(receiver) = idle {
+            // 先登记空闲连接，再通知结束；结束回调会立即调度队列中的下一个任务。
+            job.finish(result);
+            if let Some(next) = next_upload(&pool, thread, receiver, deadline).await {
+                job = next;
+                continue;
+            }
+            connection.take().unwrap().close().await;
+        } else {
+            if let Some(connection) = connection.take() {
+                connection.close().await;
+            }
+            job.finish(result);
+        }
+        break;
+    }
+}
+
+async fn open_transfer_connection(
+    job: &TransferJob,
+    profiles_path: &std::path::Path,
+) -> Result<Connection, String> {
+    let sink = job.sink.clone();
+    let (command, auth) = ssh_core::sftp_command(
+        &job.transfer.profile,
+        password(&job.transfer.profile, profiles_path)?,
+        move |event| match event {
+            SessionEvent::Auth {
+                request_id,
+                prompt,
+                confirm,
+            } => sink(TransferEvent::Auth {
+                id: request_id,
+                prompt,
+                confirm,
+            }),
+            _ => false,
+        },
+    )?;
+    *job.auth.lock().unwrap() = Some(auth.clone());
+    let result = tokio::select! {
+        _ = job.cancel.cancelled() => Err(PAUSED.into()),
+        result = Connection::open(command, auth) => result,
+    };
+    job.auth.lock().unwrap().take();
+    result
+}
+
+async fn run_transfer(job: &mut TransferJob, connection: &Connection) -> Result<(), String> {
+    let last_activity = Cell::new(Instant::now());
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+    let transfer = job.transfer.run(connection, |progress| {
+        last_activity.set(Instant::now());
+        if last_report.elapsed() >= Duration::from_millis(200) || progress.bytes == progress.total {
+            if !(job.sink)(TransferEvent::Progress(progress)) {
+                job.cancel.cancel();
+            }
+            last_report = Instant::now();
+        }
+    });
+    let watchdog = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if last_activity.get().elapsed() > Duration::from_secs(30) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = transfer => result,
+        _ = job.cancel.cancelled() => Err(PAUSED.into()),
+        _ = watchdog => Err("传输超过 30 秒无响应，已保留断点，请恢复传输".into()),
+    }
 }

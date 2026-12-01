@@ -1,4 +1,7 @@
 //! Disposable real-server verification. Not part of the installed binary.
+#[path = "verify/batch.rs"]
+mod batch;
+
 use hshell_sftp::{Connection, Direction, Transfer};
 use sha2::{Digest, Sha256};
 use ssh_core::Profile;
@@ -66,6 +69,10 @@ async fn main() {
     }
     let mode = std::env::args().nth(1).unwrap();
     let root = PathBuf::from(std::env::var_os("HSHELL_SFTP_ROOT").unwrap());
+    if mode == "batch-upload" {
+        batch::run(&root).await;
+        return;
+    }
     if mode == "authentication" {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},

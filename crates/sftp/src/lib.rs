@@ -16,5 +16,5 @@ pub use upload::{PreparedUpload, UploadPlan, UploadPreview, MAX_UPLOAD_ENTRIES};
 pub const MAX_TRANSFERS: usize = 1024;
 pub use worker::{
     start_transfer, wait_for_shutdown, BrowseRequest, Browser, BrowserEvent, TransferEvent,
-    WorkerControl,
+    TransferWorkers, WorkerControl,
 };

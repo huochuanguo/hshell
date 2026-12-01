@@ -1,6 +1,6 @@
 use hshell_sftp::{
     remote_absolute, remote_join, BrowseRequest, Browser, BrowserEvent, Direction, Transfer,
-    TransferEvent, TransferSlots, UploadGroup, UploadPreview, WorkerControl,
+    TransferEvent, TransferSlots, TransferWorkers, UploadGroup, UploadPreview, WorkerControl,
     MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_UPLOADS, MAX_TRANSFERS,
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,7 @@ pub struct Files {
     inner: Arc<Mutex<Inner>>,
     profiles: PathBuf,
     journals: PathBuf,
+    transfer_workers: TransferWorkers,
     app: tauri::AppHandle,
 }
 
@@ -162,6 +163,7 @@ impl Files {
         }
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            transfer_workers: TransferWorkers::new(profiles.clone()),
             profiles,
             journals,
             app,
@@ -204,66 +206,65 @@ impl Files {
             task.info.status = "running".into();
             task.info.error = None;
             let files = self.clone();
-            task.control = Some(hshell_sftp::start_transfer(
-                task.transfer.clone(),
-                self.profiles.clone(),
-                move |event| {
-                    if let TransferEvent::Auth {
-                        id: request_id,
-                        prompt,
-                        confirm,
-                    } = event
-                    {
-                        return files
-                            .app
-                            .emit(
-                                "sftp-transfer",
-                                TransferNotice::Auth {
-                                    id: id.clone(),
-                                    request_id,
-                                    prompt,
-                                    confirm,
-                                },
-                            )
-                            .is_ok();
-                    }
-                    let finished = matches!(event, TransferEvent::Finished(..));
-                    let info = {
-                        let mut inner = files.inner.lock().unwrap();
-                        let Some(task) = inner.tasks.get_mut(&id) else {
-                            return false;
+            task.control = Some(
+                self.transfer_workers
+                    .start(task.transfer.clone(), move |event| {
+                        if let TransferEvent::Auth {
+                            id: request_id,
+                            prompt,
+                            confirm,
+                        } = event
+                        {
+                            return files
+                                .app
+                                .emit(
+                                    "sftp-transfer",
+                                    TransferNotice::Auth {
+                                        id: id.clone(),
+                                        request_id,
+                                        prompt,
+                                        confirm,
+                                    },
+                                )
+                                .is_ok();
+                        }
+                        let finished = matches!(event, TransferEvent::Finished(..));
+                        let info = {
+                            let mut inner = files.inner.lock().unwrap();
+                            let Some(task) = inner.tasks.get_mut(&id) else {
+                                return false;
+                            };
+                            match event {
+                                TransferEvent::Progress(progress) => {
+                                    task.info.bytes = progress.bytes;
+                                    task.info.total = progress.total;
+                                    task.info.verifying = progress.verifying;
+                                }
+                                TransferEvent::Finished(transfer, result) => {
+                                    task.transfer = *transfer;
+                                    task.control.take();
+                                    task.info.bytes = task.transfer.done;
+                                    task.info.total = task.transfer.total;
+                                    task.info.verifying = false;
+                                    task.info.status =
+                                        if result.is_ok() { "complete" } else { "paused" }.into();
+                                    task.info.error = result.err();
+                                }
+                                TransferEvent::Auth { .. } => unreachable!(),
+                            }
+                            let info = task.info.clone();
+                            if info.direction == Direction::Upload && info.status == "complete" {
+                                inner.tasks.remove(&id);
+                            }
+                            info
                         };
-                        match event {
-                            TransferEvent::Progress(progress) => {
-                                task.info.bytes = progress.bytes;
-                                task.info.total = progress.total;
-                                task.info.verifying = progress.verifying;
-                            }
-                            TransferEvent::Finished(transfer, result) => {
-                                task.transfer = *transfer;
-                                task.control.take();
-                                task.info.bytes = task.transfer.done;
-                                task.info.total = task.transfer.total;
-                                task.info.verifying = false;
-                                task.info.status =
-                                    if result.is_ok() { "complete" } else { "paused" }.into();
-                                task.info.error = result.err();
-                            }
-                            TransferEvent::Auth { .. } => unreachable!(),
+                        files.notify(&info);
+                        if finished {
+                            files.pump();
                         }
-                        let info = task.info.clone();
-                        if info.direction == Direction::Upload && info.status == "complete" {
-                            inner.tasks.remove(&id);
-                        }
-                        info
-                    };
-                    files.notify(&info);
-                    if finished {
-                        files.pump();
-                    }
-                    true
-                },
-            ));
+                        true
+                    }),
+            );
             self.notify(&task.info);
         }
     }
@@ -280,6 +281,7 @@ impl Files {
     pub fn shutdown(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.shutting_down = true;
+        self.transfer_workers.stop();
         inner.browser.take();
         for task in inner.tasks.values_mut() {
             if let Some(control) = &task.control {

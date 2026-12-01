@@ -21,9 +21,12 @@ def main():
     parser.add_argument('--authentication-only',action='store_true')
     parser.add_argument('--appearance-only',action='store_true')
     parser.add_argument('--folder-only',action='store_true')
+    parser.add_argument('--batch-only',action='store_true')
+    parser.add_argument('--batch-files',type=int,default=96)
     parser.add_argument('--ssh-startup-delay',type=float,default=0,help='Test-only SSH startup delay in seconds (0 to 5)')
     args=parser.parse_args()
     if not 0<=args.ssh_startup_delay<=5:parser.error('--ssh-startup-delay must be between 0 and 5')
+    if not 12<=args.batch_files<=1024:parser.error('--batch-files must be between 12 and 1024')
     if args.appearance_only:
         assert args.gui,'Appearance verification requires --gui'
         args.gui_only=True
@@ -74,19 +77,24 @@ Host fixture-password
   LogLevel ERROR
 ''')
             startup_delay=f'sleep {args.ssh_startup_delay}\n' if args.ssh_startup_delay else ''
-            bindir=root/'bin';bindir.mkdir();wrapper=bindir/'ssh';wrapper.write_text('#!/bin/sh\n'+startup_delay+'exec /usr/bin/ssh -F '+shlex.quote(str(config))+' "$@"\n');wrapper.chmod(0o700)
-            env=os.environ.copy();env.update(PATH=str(bindir)+os.pathsep+env['PATH'],HSHELL_SFTP_ROOT=str(root),XDG_CONFIG_HOME=str(root/'config'),GTK_IM_MODULE='simple',NO_AT_BRIDGE='1')
+            # ssh -G 只解析客户端配置，不建立连接。
+            record_start="if [ \"$1\" != -G ]; then printf '%s\\n' \"$$\" >> "+shlex.quote(str(root/'ssh-starts'))+"; fi\n"
+            bindir=root/'bin';bindir.mkdir();wrapper=bindir/'ssh';wrapper.write_text('#!/bin/sh\n'+record_start+startup_delay+'exec /usr/bin/ssh -F '+shlex.quote(str(config))+' "$@"\n');wrapper.chmod(0o700)
+            env=os.environ.copy();env.update(PATH=str(bindir)+os.pathsep+env['PATH'],HSHELL_SFTP_ROOT=str(root),HSHELL_SFTP_BATCH_FILES=str(args.batch_files),XDG_CONFIG_HOME=str(root/'config'),GTK_IM_MODULE='simple',NO_AT_BRIDGE='1')
             results=[]
             gui_hash=None
             def run(mode):
-                process=subprocess.run([str(binary),mode],env=env,text=True,capture_output=True,timeout=90)
+                process=subprocess.run([str(binary),mode],env=env,text=True,capture_output=True,timeout=180 if mode=='batch-upload' else 90)
                 assert process.returncode==0,(mode,process.stdout,process.stderr)
                 value=json.loads(process.stdout.strip());results.append(value);print(json.dumps(value,ensure_ascii=False),flush=True)
-            if args.folder_only:
+            if args.batch_only:
+                run('batch-upload')
+            elif args.folder_only:
                 run('folder-upload')
             elif not args.gui_only and not args.authentication_only:
                 run('suite')
                 run('folder-upload')
+                run('batch-upload')
                 for name in ['upload','download']:
                     run('pause-'+name);run('resume-'+name)
                     # Fresh task after the completed file: the old final file is
@@ -115,7 +123,7 @@ Host fixture-password
                     if paused:subprocess.run(['docker','unpause',container],check=True,stdout=subprocess.DEVNULL);paused=False
                     if process.poll() is None:process.kill();process.wait()
                 run('resume-network')
-            if not args.gui_only and not args.folder_only:
+            if not args.gui_only and not args.folder_only and not args.batch_only:
                 run('authentication')
             if args.gui:
                 gui=Path(args.gui).resolve();result=root/'gui.json';snapshot=Path(args.output).resolve().with_suffix('.png')

@@ -80,7 +80,6 @@ fn owner_label(longname: &[u8], uid: Option<u32>) -> Option<String> {
 pub struct Connection {
     pub(crate) sftp: Sftp,
     child: Child,
-    _authentication: SubsystemAuthentication,
     diagnostic: Arc<Mutex<String>>,
     _group: ProcessGroup,
     #[cfg(windows)]
@@ -182,15 +181,20 @@ impl Connection {
                     ));
                 }
             };
+        // 握手结束后不再保留认证回调，复用连接时也不会持有上一项任务。
+        drop(auth);
         Ok(Self {
             sftp,
             child,
-            _authentication: auth,
             diagnostic,
             _group: group,
             #[cfg(windows)]
             _job: job,
         })
+    }
+
+    pub(crate) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     pub fn diagnostic(&self) -> String {

@@ -3,8 +3,8 @@ use crate::ui::{dialog_guard, dismiss, entry, icon_button, job, label};
 use gtk::{glib, prelude::*};
 use hshell_sftp::{
     BrowseRequest, Browser, BrowserEvent, Direction, Entry, Transfer, TransferEvent, TransferSlots,
-    UploadGroup, UploadPreview, WorkerControl, MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_UPLOADS,
-    MAX_TRANSFERS, MAX_UPLOAD_ENTRIES,
+    TransferWorkers, UploadGroup, UploadPreview, WorkerControl, MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONCURRENT_UPLOADS, MAX_TRANSFERS, MAX_UPLOAD_ENTRIES,
 };
 use ssh_core::{Profile, SubsystemAuthentication};
 use std::{
@@ -201,6 +201,7 @@ pub struct FilePane {
     window: gtk::ApplicationWindow,
     profiles_path: PathBuf,
     state_path: PathBuf,
+    transfer_workers: TransferWorkers,
     profile: RefCell<Option<Profile>>,
     browser: RefCell<Option<Browser>>,
     receiver: RefCell<Option<mpsc::Receiver<BrowserEvent>>>,
@@ -408,6 +409,7 @@ impl FilePane {
             browser_panel,
             queue_scroll,
             window: window.clone(),
+            transfer_workers: TransferWorkers::new(profiles_path.clone()),
             profiles_path,
             state_path,
             profile: RefCell::new(None),
@@ -709,6 +711,7 @@ impl FilePane {
     }
     pub fn stop(&self) {
         self.closed.set(true);
+        self.transfer_workers.stop();
         self.hide();
         for task in self.tasks.borrow_mut().iter_mut() {
             if let Some(control) = &task.control {
@@ -1805,15 +1808,14 @@ impl FilePane {
             let (sender, receiver) = mpsc::sync_channel(8);
             let wake = self.wake.clone();
             task.receiver = Some(receiver);
-            task.control = Some(hshell_sftp::start_transfer(
-                task.transfer.clone(),
-                self.profiles_path.clone(),
-                move |event| {
-                    let sent = sender.send(event).is_ok();
-                    let _ = wake.send(());
-                    sent
-                },
-            ));
+            task.control = Some(
+                self.transfer_workers
+                    .start(task.transfer.clone(), move |event| {
+                        let sent = sender.send(event).is_ok();
+                        let _ = wake.send(());
+                        sent
+                    }),
+            );
             task.state = State::Running;
             task.last = (task.transfer.done, Instant::now());
             task.detail.set_text("正在连接…");
